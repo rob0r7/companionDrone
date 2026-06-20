@@ -2237,28 +2237,97 @@ local on_player_deconstructed_area = function(event)
     dissect_and_queue_area(event.player_index, player.physical_position, event.area)
 end
 
+local function get_blueprint_type(blueprint_record)
+    if not blueprint_record then return nil end
+
+    local ok, blueprint_type = pcall(function()
+        return blueprint_record.type
+    end)
+
+    return ok and blueprint_type or nil
+end
+
+local function get_blueprint_book_children(blueprint_record)
+    if not blueprint_record then return {} end
+
+    local ok_contents, contents = pcall(function()
+        return blueprint_record.contents
+    end)
+    if ok_contents and contents then
+        return contents
+    end
+
+    local ok_inventory, inventory = pcall(function()
+        if blueprint_record.get_inventory then
+            return blueprint_record.get_inventory(defines.inventory.item_main)
+        end
+    end)
+
+    if not ok_inventory or not inventory then
+        return {}
+    end
+
+    local ok_size, size = pcall(function()
+        return #inventory
+    end)
+    if not ok_size then
+        return {}
+    end
+
+    local children = {}
+    for i = 1, size do
+        local ok_item, item = pcall(function()
+            return inventory[i]
+        end)
+        local ok_valid, valid_for_read = pcall(function()
+            return item and item.valid_for_read
+        end)
+        if ok_item and ok_valid and valid_for_read then
+            table.insert(children, item)
+        end
+    end
+
+    return children
+end
+
 local function get_all_blueprint_entities(blueprint_record)
     local entities = {}
+    local blueprint_type = get_blueprint_type(blueprint_record)
 
-    if blueprint_record.type == "blueprint-book" and blueprint_record.object_name == "LuaItem" then
-        blueprint_record = blueprint_record.get_inventory(defines.inventory.item_main)[blueprint_record.active_index]
+    if not blueprint_type then
+        return entities
+    end
 
-        return get_all_blueprint_entities(blueprint_record)
+    if blueprint_type == "blueprint-book" and blueprint_record.object_name == "LuaItem" then
+        local ok_inventory, inventory = pcall(function()
+            return blueprint_record.get_inventory(defines.inventory.item_main)
+        end)
+        local ok_active_index, active_index = pcall(function()
+            return blueprint_record.active_index
+        end)
+
+        if ok_inventory and inventory and ok_active_index and active_index and inventory[active_index] then
+            return get_all_blueprint_entities(inventory[active_index])
+        end
+
+        return entities
     end
 
     -- Check if the item is a blueprint book
-    if blueprint_record.type == "blueprint-book" then
+    if blueprint_type == "blueprint-book" then
         -- Recursively process each item inside the book
-        for _, item in pairs(blueprint_record.contents) do
+        for _, item in pairs(get_blueprint_book_children(blueprint_record)) do
             local nested_entities = get_all_blueprint_entities(item)
             for _, nested_entity in pairs(nested_entities) do
                 table.insert(entities, nested_entity)
             end
         end
-    elseif blueprint_record.type == "blueprint" then
+    elseif blueprint_type == "blueprint" then
         -- Add entities if it's a single blueprint
-        local blueprint_entities = blueprint_record.get_blueprint_entities()
-        if blueprint_entities then
+        local ok_entities, blueprint_entities = pcall(function()
+            return blueprint_record.get_blueprint_entities()
+        end)
+        if ok_entities and blueprint_entities then
             for _, entity in pairs(blueprint_entities) do
                 table.insert(entities, entity)
             end
@@ -2275,13 +2344,28 @@ local get_blueprint_area = function(player, offset)
     local position
 
     if player.cursor_stack and player.cursor_stack.valid_for_read then
+        local source
         if player.cursor_stack.object_name == "LuaRecord" and player.cursor_stack.count > 0 then
-            entities = get_all_blueprint_entities(player.cursor_stack)
+            source = player.cursor_stack
         else
-            entities = get_all_blueprint_entities(player.cursor_stack.item)
+            source = player.cursor_stack.item
+        end
+
+        local ok, result = pcall(get_all_blueprint_entities, source)
+        if ok then
+            entities = result
+        else
+            log("companion-drones-mjlfix: failed to inspect cursor_stack blueprint: " .. tostring(result))
+            entities = {}
         end
     elseif player.cursor_record then
-        entities = get_all_blueprint_entities(player.cursor_record)
+        local ok, result = pcall(get_all_blueprint_entities, player.cursor_record)
+        if ok then
+            entities = result
+        else
+            log("companion-drones-mjlfix: failed to inspect cursor_record blueprint: " .. tostring(result))
+            entities = {}
+        end
     else
         max = 32
     end
